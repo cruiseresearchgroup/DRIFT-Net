@@ -195,9 +195,12 @@ if __name__ == "__main__":
     params = read_cli(parser).parse_args()
     run, config, ckpt_dir, RANK, CPU_CORES = setup(params)
 
+    use_just_velocities = params.just_velocities or bool(
+        config.get("just_velocities", False)
+    )
     train_eval_set_kwargs = (
         {"just_velocities": True}
-        if ("incompressible" in config["dataset"]) and params.just_velocities
+        if ("incompressible" in config["dataset"]) and use_just_velocities
         else {}
     )
     if params.move_data is not None:
@@ -270,6 +273,14 @@ if __name__ == "__main__":
             use_conditioning=time_involved,
             learn_residual=False,
             use_spectral=config["use_spectral"],
+            hf_loss_lambda=config.get("hf_loss_lambda", 0.0),
+            hf_loss_alpha=config.get("hf_loss_alpha", 1.5),
+            gate_distill_lambda=config.get("gate_distill_lambda", 0.0),
+            spectral_num_blocks=config.get("spectral_num_blocks", 8),
+            spectral_mlp_ratio=config.get("spectral_mlp_ratio", 0.5),
+            spatial_ratio=config.get("spatial_ratio", 0.5),
+            spatial_padding_mode=config.get("spatial_padding_mode", "zeros"),
+            mask_sharpness=config.get("mask_sharpness", 6.0),
         )
         if params.finetune_from is None or params.replace_embedding_recovery
         else None
@@ -425,12 +436,12 @@ if __name__ == "__main__":
         print("Testing...")
         test_set_kwargs = (
             {"just_velocities": True}
-            if ("incompressible" in config["dataset"]) and params.just_velocities
+            if ("incompressible" in config["dataset"]) and use_just_velocities
             else {}
         )
         out_test_set_kwargs = (
             {"just_velocities": True}
-            if ("incompressible" in config["dataset"]) and params.just_velocities
+            if ("incompressible" in config["dataset"]) and use_just_velocities
             else {}
         )
         if params.move_data is not None:

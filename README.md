@@ -90,15 +90,15 @@ Here, `model_config` is a `DriftNetConfig` with the correct input/output dimensi
 The easiest way to train or finetune **DRIFT-Net** on your own dataset is by plugging in your own dataset and running the provided training script as follows:
 
 ```bash
-accelerate launch driftnet/train.py
-    --config <CONFIG_FILE>
-    --wandb_run_name <WANDB_RUN_NAME>
-    --wandb_project_name <WANDB_PROJECT_NAME>
-    --checkpoint_path <CHECKPOINT_PATH>
-    --data_path <DATA_PATH>
+accelerate launch driftnet/train.py \
+    --config <CONFIG_FILE> \
+    --wandb_run_name <WANDB_RUN_NAME> \
+    --wandb_project_name <WANDB_PROJECT_NAME> \
+    --checkpoint_path <CHECKPOINT_PATH> \
+    --data_path <DATA_PATH> \
     --max_num_train_time_steps 20 \
     --train_time_step_size 1 \
-    --train_small_time_transition 
+    --train_small_time_transition
 ```
 
 For more arguments and options, see the help message of the script:
@@ -169,3 +169,4 @@ If you find this repository useful, please cite:
   journal={arXiv preprint arXiv:2509.24868},
   year={2025}
 }
+```

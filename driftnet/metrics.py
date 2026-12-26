@@ -9,19 +9,26 @@ def lp_error(preds: np.ndarray, targets: np.ndarray, p=1):
     return np.sum(errors, axis=-1) ** (1 / p)
 
 
+def _to_nchw(x):
+    if x.ndim == 3:
+        x = x[:, None, ...]
+    return x
+
+
 def relative_lp_error(
     preds: np.ndarray,
     targets: np.ndarray,
     p=1,
     return_percent=True,
 ):
+    preds = _to_nchw(preds)
+    targets = _to_nchw(targets)
     num_samples, num_channels, _, _ = preds.shape
     preds = preds.reshape(num_samples, num_channels, -1)
     targets = targets.reshape(num_samples, num_channels, -1)
     errors = np.sum(np.abs(preds - targets) ** p, axis=-1)
     normalization_factor = np.sum(np.abs(targets) ** p, axis=-1)
 
-    # catch 0 division
     normalization_factor = np.sum(normalization_factor, axis=-1)
     normalization_factor = np.where(
         normalization_factor == 0, 1e-10, normalization_factor
@@ -53,24 +60,6 @@ def median_relative_lp_error(
 ):
     errors = relative_lp_error(preds, targets, p, return_percent)
     return np.median(errors, axis=0)
-
-def _to_nchw(x):
-    # Allow (N,C,H,W) or (N,H,W)
-    if x.ndim == 3:
-        x = x[:, None, ...]
-    return x
-
-def relative_lp_error(preds, targets, p=1, return_percent=True):
-    preds = _to_nchw(preds); targets = _to_nchw(targets)
-    N, C, H, W = preds.shape
-    a = preds.reshape(N, C, -1)
-    b = targets.reshape(N, C, -1)
-    num = np.sum(np.abs(a - b) ** p, axis=-1)
-    den = np.sum(np.abs(b) ** p, axis=-1)
-    den = np.where(den == 0, 1e-10, den)
-    err = (np.sum(num, axis=-1) / np.sum(den, axis=-1)) ** (1.0 / p)
-    if return_percent: err *= 100
-    return err
 
 # ---- 2D: Isotropic energy spectrum E(k) (scalar field; for KS-2D/NS-2D) ----
 def radial_energy_spectrum(field):

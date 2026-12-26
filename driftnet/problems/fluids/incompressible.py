@@ -1,3 +1,6 @@
+import os
+import re
+import glob
 import torch
 import h5py
 import numpy as np
@@ -147,7 +150,9 @@ class IncompressibleBase(BaseTimeDataset):
 
 
 class KolmogorovFlow(BaseTimeDataset):
-    def __init__(self, *args, tracer=False, just_velocities=False, **kwargs):
+    def __init__(
+        self, *args, tracer=False, just_velocities=False, resolution=None, **kwargs
+    ):
         super().__init__(*args, **kwargs)
         assert self.max_num_time_steps * self.time_step_size <= 20
 
@@ -159,9 +164,32 @@ class KolmogorovFlow(BaseTimeDataset):
         self.resolution = 128
         self.just_velocities = just_velocities
 
-        data_path = self.data_path + "/FNS-KF.nc"
-        data_path = self._move_to_local_scratch(data_path)
-        self.reader = h5py.File(data_path, "r")
+        single_path = os.path.join(self.data_path, "FNS-KF.nc")
+        if os.path.exists(single_path):
+            single_path = self._move_to_local_scratch(single_path)
+            self.reader = h5py.File(single_path, "r")
+            self.shard_readers = None
+            self.shard_offsets = None
+        else:
+            shards = glob.glob(os.path.join(self.data_path, "solution_*.nc"))
+            if not shards:
+                shards = glob.glob(
+                    os.path.join(self.data_path, "FNS-KF", "solution_*.nc")
+                )
+            shards.sort(
+                key=lambda p: int(re.search(r"(\d+)", os.path.basename(p)).group(1))
+            )
+            if not shards:
+                raise FileNotFoundError(
+                    f"Neither {single_path} nor solution_*.nc shards found under {self.data_path}"
+                )
+            self.reader = None
+            self.shard_readers = [h5py.File(p, "r") for p in shards]
+            offsets = [0]
+            for r in self.shard_readers:
+                offsets.append(offsets[-1] + r["solution"].shape[0])
+            self.shard_offsets = offsets
+            self.N_max = min(self.N_max, offsets[-1])
 
         self.constants = copy.deepcopy(CONSTANTS)
         self.constants["mean"][1] = -2.2424793e-13
@@ -205,19 +233,43 @@ class KolmogorovFlow(BaseTimeDataset):
                 dim=0,
             )
 
+        if resolution is None:
+            self.res = None
+        else:
+            if resolution > 128:
+                raise ValueError("Resolution must be <= 128")
+            self.res = resolution
+
         self.post_init()
+
+    def _downsample(self, image, target_size):
+        image = image.unsqueeze(0)
+        image_size = image.shape[-2]
+        freqs = torch.fft.fftfreq(image_size, d=1 / image_size)
+        sel = torch.logical_and(freqs >= -target_size / 2, freqs <= target_size / 2 - 1)
+        image_hat = torch.fft.fft2(image, norm="forward")
+        image_hat = image_hat[:, :, sel, :][:, :, :, sel]
+        image = torch.fft.ifft2(image_hat, norm="forward").real
+        return image.squeeze(0)
+
+    def _read_solution(self, traj_idx, t_idx):
+        if self.reader is not None:
+            return self.reader["solution"][traj_idx, t_idx, 0:2]
+        shard_idx = int(np.searchsorted(self.shard_offsets, traj_idx, side="right")) - 1
+        local_idx = traj_idx - self.shard_offsets[shard_idx]
+        return self.shard_readers[shard_idx]["solution"][local_idx, t_idx, 0:2]
 
     def __getitem__(self, idx):
         i, t, t1, t2 = self._idx_map(idx)
         time = t / self.constants["time"]
 
         inputs_v = (
-            torch.from_numpy(self.reader["solution"][i + self.start, t1, 0:2])
+            torch.from_numpy(self._read_solution(i + self.start, t1))
             .type(torch.float32)
             .reshape(2, self.resolution, self.resolution)
         )
         label_v = (
-            torch.from_numpy(self.reader["solution"][i + self.start, t2, 0:2])
+            torch.from_numpy(self._read_solution(i + self.start, t2))
             .type(torch.float32)
             .reshape(2, self.resolution, self.resolution)
         )
@@ -235,6 +287,10 @@ class KolmogorovFlow(BaseTimeDataset):
         inputs = torch.cat([inputs, self.forcing], dim=0)
         if not self.just_velocities:
             label = torch.cat([label, self.forcing], dim=0)
+
+        if self.res is not None:
+            inputs = self._downsample(inputs, self.res)
+            label = self._downsample(label, self.res)
 
         return {
             "pixel_values": inputs,

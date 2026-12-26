@@ -85,7 +85,11 @@ def read_cli(parser):
 def get_num_parameters(model):
     """Returns the number of trainable parameters in a model."""
 
-    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+    return sum(
+        p.numel() * (2 if p.is_complex() else 1)
+        for p in model.parameters()
+        if p.requires_grad
+    )
 
 
 def get_num_parameters_no_embed(model):
@@ -93,5 +97,5 @@ def get_num_parameters_no_embed(model):
     out = 0
     for name, p in model.named_parameters():
         if not ("embeddings" in name or "patch_recovery" in name) and p.requires_grad:
-            out += p.numel()
+            out += p.numel() * (2 if p.is_complex() else 1)
     return out

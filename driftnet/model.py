@@ -1,5 +1,5 @@
 """
-The prototype of this framework is ScOT, but when use_spectral=True the model replaces the original SwinV2 modules with DRIFT-Net modules.
+The prototype of this framework is ScOT, and when use_spectral=True the model replaces the original SwinV2 modules with DRIFT-Net modules.
 
 A lot of this file is taken from the transformers library and changed to our purposes. Huggingface Transformers is licensed under
 Apache 2.0 License, see trainer.py for details.
@@ -32,6 +32,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
+from dataclasses import dataclass
+from typing import Optional, Union, Tuple, List
+import collections
+import math
+
+import torch
+from torch import nn, Tensor
+import torch.nn.functional as F
+
 from transformers import (
     Swinv2PreTrainedModel,
     PretrainedConfig,
@@ -46,44 +55,34 @@ from transformers.models.swinv2.modeling_swinv2 import (
     window_partition,
 )
 from transformers.utils import ModelOutput
-from dataclasses import dataclass
-import torch
-from torch import nn
-from typing import Optional, Union, Tuple, List
-import math
-import collections
-import torch, torch.nn as nn
-import pywt
-import numpy as np
-from torch import Tensor
-from pytorch_wavelets import DWTForward, DWTInverse
 
 
-
-class RadialBandGate(nn.Module):
-    """
-    Divide the (h_fft, w_fft) frequency plane of rFFT2 into num_bands segments by radius:
-    Input: feat_flat shape (B, C, F) -- feature amplitude at each frequency point (e.g., |err|, |E_high-E_low|)
-    Output: alpha_flat shape (B, C, F) -- per-frequency gating, derived from weights of each frequency band
-    """
-    def __init__(self, h_fft: int, w_fft: int, num_bands: int = 6, hidden: int = 128, pool: str = "mean"):
+class _LegacyRadialBandGate(nn.Module):
+    def __init__(
+        self,
+        h_fft: int,
+        w_fft: int,
+        num_bands: int = 6,
+        hidden: int = 128,
+        pool: str = "mean",
+    ):
         super().__init__()
         self.h_fft = h_fft
         self.w_fft = w_fft
         self.num_bands = num_bands
         self.pool = pool
 
-        yy = torch.arange(h_fft).float().unsqueeze(1)  
-        xx = torch.arange(w_fft).float().unsqueeze(0)  
+        yy = torch.arange(h_fft).float().unsqueeze(1)
+        xx = torch.arange(w_fft).float().unsqueeze(0)
         ry = yy / max(h_fft - 1, 1)
         rx = xx / max(w_fft - 1, 1)
-        r = torch.sqrt(ry ** 2 + rx ** 2)           
+        r = torch.sqrt(ry**2 + rx**2)
         r = r / (r.max() + 1e-8)
-        band_id = torch.clamp((r * num_bands).floor(), max=num_bands - 1).long()  
-        band_id_flat = band_id.reshape(-1)  
+        band_id = torch.clamp((r * num_bands).floor(), max=num_bands - 1).long()
+        band_id_flat = band_id.reshape(-1)
         band_counts = torch.zeros(num_bands, dtype=torch.float32)
         for b in range(num_bands):
-            band_counts[b] = (band_id_flat == b).sum().float().clamp_(min=1.)
+            band_counts[b] = (band_id_flat == b).sum().float().clamp_(min=1.0)
 
         self.register_buffer("band_id_flat", band_id_flat, persistent=False)
         self.register_buffer("band_counts", band_counts, persistent=False)
@@ -92,33 +91,33 @@ class RadialBandGate(nn.Module):
             nn.Linear(num_bands, hidden),
             nn.ReLU(inplace=True),
             nn.Linear(hidden, num_bands),
-            nn.Sigmoid()
+            nn.Sigmoid(),
         )
 
     def forward(self, feat_flat: torch.Tensor) -> torch.Tensor:
+        batch_size, channels, freq_len = feat_flat.shape
+        idx = self.band_id_flat.view(1, 1, freq_len).expand(
+            batch_size, channels, freq_len
+        )
+        sums = torch.zeros(
+            batch_size,
+            channels,
+            self.num_bands,
+            device=feat_flat.device,
+            dtype=feat_flat.dtype,
+        )
+        sums.scatter_add_(2, idx, feat_flat)
+        means = sums / (self.band_counts.view(1, 1, -1) + 1e-6)
+        alpha_band = self.mlp(means.view(batch_size * channels, self.num_bands)).view(
+            batch_size, channels, self.num_bands
+        )
+        return torch.gather(alpha_band, 2, idx)
 
-        B, C, F = feat_flat.shape
-        idx = self.band_id_flat.view(1, 1, F).expand(B, C, F)  
 
-        sums = torch.zeros(B, C, self.num_bands, device=feat_flat.device, dtype=feat_flat.dtype)
-        sums.scatter_add_(2, idx, feat_flat)  
-        means = sums / (self.band_counts.view(1, 1, -1) + 1e-6)  
-
-        alpha_band = self.mlp(means.view(B * C, self.num_bands)).view(B, C, self.num_bands)  
-
-        alpha_flat = torch.gather(alpha_band, 2, idx)  
-        return alpha_flat
-
-
-class SpectralWaveletGateBlock(nn.Module):
-    """
-    Simplified spectral gating with radial band gating.
-    - Forward fusion always uses "student gating" (consistent between train and eval)
-    - Optional during training: use ground truth to generate "teacher gating", only for distillation loss; does not participate in fusion
-    """
+class _LegacySpectralGateBlock(nn.Module):
     def __init__(self, config, dim, patch_grid, drop_path=0.0):
         super().__init__()
-        self.config = config                          
+        self.config = config
         self.FFT_norm = config.fft_norm
 
         init_range = config.initializer_range
@@ -126,66 +125,288 @@ class SpectralWaveletGateBlock(nn.Module):
         imag = torch.randn(dim, dim) * init_range
         self.weight = nn.Parameter(torch.complex(real, imag))
 
-        self.conv_local = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim, bias=False)
-
+        self.conv_local = nn.Conv2d(
+            dim, dim, kernel_size=3, padding=1, groups=dim, bias=False
+        )
         self.linear = nn.Linear(dim, dim)
 
-        Norm = nn.LayerNorm if not config.use_conditioning else ConditionalLayerNorm
-        self.norm = Norm(dim, eps=config.layer_norm_eps)
+        norm_cls = LayerNorm if not config.use_conditioning else ConditionalLayerNorm
+        self.norm = norm_cls(dim, eps=config.layer_norm_eps)
         self.drop_path = Swinv2DropPath(drop_path) if drop_path > 0 else nn.Identity()
 
         res = patch_grid if isinstance(patch_grid, int) else patch_grid[0]
-        Wf = res // 2 + 1
-        self.band_gate = RadialBandGate(h_fft=res, w_fft=Wf,
-                                        num_bands=config.num_bands,
-                                        hidden=config.gate_hidden)
+        w_fft = res // 2 + 1
+        self.band_gate = _LegacyRadialBandGate(
+            h_fft=res,
+            w_fft=w_fft,
+            num_bands=config.num_bands,
+            hidden=config.gate_hidden,
+        )
 
         self.kx = nn.Parameter(torch.tensor(0.25))
         self.ky = nn.Parameter(torch.tensor(0.25))
-
         self.last_gate_loss = None
 
     def forward(self, x, time, U_true=None):
         self.last_gate_loss = None
+        batch_size, seq_len, channels = x.shape
+        h = w = math.isqrt(seq_len)
+        x2 = x.view(batch_size, h, w, channels).permute(0, 3, 1, 2)
+        amp_device = "cuda" if x2.is_cuda else "cpu"
 
-        B, HW, C = x.shape
-        h = w = int(HW ** 0.5)
-        x2 = x.view(B, h, w, C).permute(0, 3, 1, 2)                
-        Xf = torch.fft.rfft2(x2, norm=self.FFT_norm)               
-        _, _, h_fft, w_fft = Xf.shape
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            xf = torch.fft.rfft2(x2.float(), norm=self.FFT_norm)
+            _, _, h_fft, w_fft = xf.shape
 
-        kx = int(torch.sigmoid(self.kx) * h_fft)
-        ky = int(torch.sigmoid(self.ky) * w_fft)
-        mask = torch.zeros(h_fft, w_fft, dtype=torch.bool, device=Xf.device)
-        mask[:kx, :ky] = True
+            kx = int(torch.sigmoid(self.kx.float()) * h_fft)
+            ky = int(torch.sigmoid(self.ky.float()) * w_fft)
+            mask = torch.zeros(h_fft, w_fft, dtype=torch.bool, device=xf.device)
+            mask[:kx, :ky] = True
 
-        Xf_low = Xf * mask[None, None]
-        Xf_low_flat = Xf_low.view(B, C, -1)
-        Xf_low_mapped = (self.weight @ Xf_low_flat).view(B, C, h_fft, w_fft)
-        Xf_high = Xf - Xf_low
+            xf_low = xf * mask[None, None]
+            xf_low_flat = xf_low.view(batch_size, channels, -1)
+            xf_low_mapped = (self.weight @ xf_low_flat).view(
+                batch_size, channels, h_fft, w_fft
+            )
+            xf_high = xf - xf_low
 
-        feat_pred  = (Xf_high.abs().flatten(2) - Xf_low.abs().flatten(2)).abs()  
-        alpha_pred = self.band_gate(feat_pred).view(B, C, h_fft, w_fft)          
+            feat_pred = (xf_high.abs().flatten(2) - xf_low.abs().flatten(2)).abs()
+            alpha_pred = self.band_gate(feat_pred).view(
+                batch_size, channels, h_fft, w_fft
+            )
 
-        lam = getattr(self.config, "gate_distill_lambda", 0.0)
-        if (U_true is not None) and self.training and lam > 0.0:
-            true_f   = torch.fft.rfft2(U_true, norm=self.FFT_norm)               
-            feat_tgt = (true_f - Xf).abs().flatten(2)                            
-            alpha_tgt = self.band_gate(feat_tgt).view(B, C, h_fft, w_fft).detach()
-            a_pred = alpha_pred.flatten(2).mean(-1)                              
-            a_tgt  = alpha_tgt .flatten(2).mean(-1)                              
-            self.last_gate_loss = torch.nn.functional.mse_loss(a_pred, a_tgt)
+            lam = getattr(self.config, "gate_distill_lambda", 0.0)
+            if (U_true is not None) and self.training and lam > 0.0:
+                true_f = torch.fft.rfft2(U_true.float(), norm=self.FFT_norm)
+                feat_tgt = (true_f - xf).abs().flatten(2)
+                alpha_tgt = (
+                    self.band_gate(feat_tgt).view(batch_size, channels, h_fft, w_fft).detach()
+                )
+                a_pred = alpha_pred.flatten(2).mean(-1)
+                a_tgt = alpha_tgt.flatten(2).mean(-1)
+                self.last_gate_loss = F.mse_loss(a_pred, a_tgt)
 
-
-        Xf_fused = alpha_pred * Xf_low_mapped + (1.0 - alpha_pred) * Xf_high
-        x_spec = torch.fft.irfft2(Xf_fused, s=(h, w), norm=self.FFT_norm)        
+            xf_fused = alpha_pred * xf_low_mapped + (1.0 - alpha_pred) * xf_high
+            x_spec = torch.fft.irfft2(xf_fused, s=(h, w), norm=self.FFT_norm).to(
+                x2.dtype
+            )
 
         xl = self.conv_local(x2)
-        xc = self.linear(x2.permute(0, 2, 3, 1).reshape(B, HW, C)).reshape(B, h, w, C).permute(0, 3, 1, 2)
+        xc = (
+            self.linear(x2.permute(0, 2, 3, 1).reshape(batch_size, seq_len, channels))
+            .reshape(batch_size, h, w, channels)
+            .permute(0, 3, 1, 2)
+        )
 
-        y = (x_spec + xl + xc).permute(0, 2, 3, 1).reshape(B, HW, C)
+        y = (x_spec + xl + xc).permute(0, 2, 3, 1).reshape(batch_size, seq_len, channels)
         y = self.norm(y, time)
         return self.drop_path(y)
+
+
+def _build_isotropic_freq_buffers(h: int, w: int, num_bands: int, device=None):
+    w_fft = w // 2 + 1
+    fy = torch.fft.fftfreq(h, d=1.0, device=device).abs() * 2.0
+    fx = torch.fft.rfftfreq(w, d=1.0, device=device).abs() * 2.0
+    r = torch.sqrt((fy[:, None].square() + fx[None, :].square()) * 0.5)
+    band_id = torch.clamp((r * num_bands).floor(), max=num_bands - 1).long()
+    band_id_flat = band_id.reshape(-1)
+
+    freq_len = h * w_fft
+    pool_mat = torch.zeros(freq_len, num_bands, dtype=torch.float32, device=device)
+    for b in range(num_bands):
+        mask = band_id_flat == b
+        cnt = mask.sum().item()
+        if cnt > 0:
+            pool_mat[mask, b] = 1.0 / cnt
+    return fy[:, None], fx[None, :], band_id_flat, pool_mat
+
+
+class RadialBandGate(nn.Module):
+    def __init__(self, h: int, w: int, num_bands: int = 6, hidden: int = 64):
+        super().__init__()
+        self.h = h
+        self.w = w
+        self.w_fft = w // 2 + 1
+        self.num_bands = num_bands
+
+        _, _, band_id_flat, pool_mat = _build_isotropic_freq_buffers(h, w, num_bands)
+        self.register_buffer("band_id_flat", band_id_flat, persistent=False)
+        self.register_buffer("pool_mat", pool_mat, persistent=False)
+
+        self.mlp = nn.Sequential(
+            nn.Linear(num_bands, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, num_bands),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, mag_sq: torch.Tensor) -> torch.Tensor:
+        batch_size, channels, h_fft, w_fft = mag_sq.shape
+        if h_fft == self.h and w_fft == self.w_fft:
+            band_id_flat = self.band_id_flat
+            pool_mat = self.pool_mat
+        else:
+            _, _, band_id_flat, pool_mat = _build_isotropic_freq_buffers(
+                h_fft, (w_fft - 1) * 2, self.num_bands, device=mag_sq.device
+            )
+
+        feat = torch.log1p(mag_sq.flatten(2))
+        means = torch.matmul(feat, pool_mat.to(feat.dtype))
+        alpha_band = self.mlp(means)
+        alpha = alpha_band.index_select(2, band_id_flat).view(
+            batch_size, channels, h_fft, w_fft
+        )
+        return alpha
+
+
+class ComplexBlockMLP(nn.Module):
+    def __init__(self, dim: int, num_blocks: int = 8, mlp_ratio: float = 0.5):
+        super().__init__()
+        while dim % num_blocks != 0 and num_blocks > 1:
+            num_blocks -= 1
+        self.num_blocks = num_blocks
+        self.block_size = dim // num_blocks
+        hidden_ch = max(num_blocks * 4, int(round(2 * dim * mlp_ratio)))
+        hidden_ch = ((hidden_ch + num_blocks - 1) // num_blocks) * num_blocks
+
+        self.fc1 = nn.Conv2d(
+            2 * dim, hidden_ch, kernel_size=1, groups=num_blocks, bias=True
+        )
+        self.fc2 = nn.Conv2d(
+            hidden_ch, 2 * dim, kernel_size=1, groups=num_blocks, bias=True
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        batch_size, channels, height, w_fft = z.shape
+        k = self.num_blocks
+        d = self.block_size
+        z_ri = torch.stack(
+            (z.real.view(batch_size, k, d, height, w_fft),
+             z.imag.view(batch_size, k, d, height, w_fft)),
+            dim=2,
+        ).reshape(batch_size, 2 * channels, height, w_fft)
+        out = self.fc2(F.gelu(self.fc1(z_ri))).float().view(
+            batch_size, k, 2, d, height, w_fft
+        )
+        return torch.complex(
+            out[:, :, 0].reshape(batch_size, channels, height, w_fft),
+            out[:, :, 1].reshape(batch_size, channels, height, w_fft),
+        )
+
+
+class SpectralWaveletGateBlock(nn.Module):
+    def __init__(self, config, dim: int, patch_grid, drop_path: float = 0.0):
+        super().__init__()
+        self.config = config
+        self.dim = dim
+        h, w = (
+            (patch_grid, patch_grid)
+            if isinstance(patch_grid, int)
+            else (patch_grid[0], patch_grid[1])
+        )
+        self.h = h
+        self.w = w
+        self.w_fft = w // 2 + 1
+
+        fy, fx, _, _ = _build_isotropic_freq_buffers(h, w, config.num_bands)
+        self.register_buffer("fy_sq", fy.square(), persistent=False)
+        self.register_buffer("fx_sq", fx.square(), persistent=False)
+
+        self.kx = nn.Parameter(torch.tensor(0.5))
+        self.ky = nn.Parameter(torch.tensor(0.5))
+        self.mask_sharpness = getattr(config, "mask_sharpness", 6.0)
+
+        mode_w = torch.zeros(dim, h, self.w_fft, 2)
+        mode_w[..., 0] = 1.0 + torch.randn(dim, h, self.w_fft) * 0.02
+        mode_w[..., 1] = torch.randn(dim, h, self.w_fft) * 0.02
+        self.mode_weight = nn.Parameter(mode_w)
+
+        self.spec_mlp = ComplexBlockMLP(
+            dim=dim,
+            num_blocks=getattr(config, "spectral_num_blocks", 8),
+            mlp_ratio=getattr(config, "spectral_mlp_ratio", 0.5),
+        )
+
+        self.band_gate = RadialBandGate(
+            h=h,
+            w=w,
+            num_bands=config.num_bands,
+            hidden=min(getattr(config, "gate_hidden", 64), 64),
+        )
+
+        spatial_ratio = getattr(config, "spatial_ratio", 0.5)
+        c_sp = max(8, int(round(dim * spatial_ratio)))
+        k_sp = 5 if min(h, w) >= 8 else 3
+        pad_mode = getattr(config, "spatial_padding_mode", "zeros")
+
+        self.spatial_in = nn.Conv2d(dim, 2 * c_sp, kernel_size=1, bias=True)
+        self.spatial_dw = nn.Conv2d(
+            c_sp,
+            c_sp,
+            kernel_size=k_sp,
+            padding=k_sp // 2,
+            groups=c_sp,
+            padding_mode=pad_mode,
+            bias=True,
+        )
+        self.spatial_out = nn.Conv2d(c_sp, dim, kernel_size=1, bias=True)
+
+        self.spec_scale = nn.Parameter(torch.ones(1, dim, 1, 1))
+        self.local_scale = nn.Parameter(torch.ones(1, dim, 1, 1))
+
+        self.last_gate_loss = None
+
+    def _get_mode_weight_and_freqs(self, h: int, w: int, device):
+        w_fft = w // 2 + 1
+        if h == self.h and w_fft == self.w_fft:
+            return self.mode_weight, self.fy_sq, self.fx_sq
+        fy, fx, _, _ = _build_isotropic_freq_buffers(
+            h, w, self.config.num_bands, device=device
+        )
+        mw = self.mode_weight.permute(3, 0, 1, 2)
+        mw = F.interpolate(mw, size=(h, w_fft), mode="bilinear", align_corners=False)
+        mw = mw.permute(1, 2, 3, 0).contiguous()
+        return mw, fy.square(), fx.square()
+
+    def forward(self, x: torch.Tensor, time=None, U_true=None) -> torch.Tensor:
+        self.last_gate_loss = None
+        batch_size, seq_len, channels = x.shape
+        h = w = math.isqrt(seq_len)
+
+        x2 = x.view(batch_size, h, w, channels).permute(0, 3, 1, 2)
+        amp_device = "cuda" if x2.is_cuda else "cpu"
+
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            xf = torch.fft.rfft2(x2.float(), norm="ortho")
+            mw, fy_sq, fx_sq = self._get_mode_weight_and_freqs(h, w, xf.device)
+
+            inv_cx_sq = 1.0 / (0.15 + 0.85 * torch.sigmoid(self.kx.float())).square()
+            inv_cy_sq = 1.0 / (0.15 + 0.85 * torch.sigmoid(self.ky.float())).square()
+            dist_sq = fy_sq * inv_cy_sq + fx_sq * inv_cx_sq
+            soft_mask = torch.sigmoid(self.mask_sharpness * (1.0 - dist_sq))[
+                None, None
+            ]
+
+            h_complex = torch.view_as_complex(mw.float())
+            z_filt = xf * h_complex.unsqueeze(0)
+            mag_sq = xf.real.square() + xf.imag.square()
+            alpha = self.band_gate(mag_sq)
+
+        z_mlp = self.spec_mlp(z_filt)
+
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            z_spec = z_filt + soft_mask * z_mlp
+            z_out = xf + alpha * (z_spec - xf)
+            x_spec = torch.fft.irfft2(z_out, s=(h, w), norm="ortho").to(x2.dtype)
+
+        u, v = self.spatial_in(x2).chunk(2, dim=1)
+        x_local = self.spatial_out(self.spatial_dw(u) * F.gelu(v))
+
+        return (
+            (self.spec_scale * x_spec + self.local_scale * x_local)
+            .permute(0, 2, 3, 1)
+            .reshape(batch_size, seq_len, channels)
+        )
 
 
 @dataclass
@@ -198,7 +419,6 @@ class ScOTOutput(ModelOutput):
 
 
 class ScOTConfig(PretrainedConfig):
-    """Configuration for ScOT model with always-on spectral enhancements."""
     model_type = "swinv2"
     attribute_map = {
         "num_attention_heads": "num_heads",
@@ -230,18 +450,30 @@ class ScOTConfig(PretrainedConfig):
         residual_model="convnext",
         use_conditioning=False,
         learn_residual=False,
-        use_spectral=False,
-        fft_norm="forward",
+        use_spectral=True,
+        spectral_block=None,
+        fft_norm="ortho",
         num_bands=6,
         band_pool="mean",
-        gate_hidden=128,
-        hf_loss_lambda=0.3,
+        gate_hidden=64,
+        hf_loss_lambda=0.0,
         hf_loss_alpha=1.5,
-        gate_distill_lambda=0.0, 
+        gate_distill_lambda=0.0,
+        spectral_num_blocks=None,
+        spectral_mlp_ratio=0.5,
+        spatial_ratio=0.5,
+        spatial_padding_mode="zeros",
+        mask_sharpness=6.0,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        if spectral_block is None:
+            if fft_norm == "forward" and spectral_num_blocks is None:
+                spectral_block = "legacy"
+            else:
+                spectral_block = "dual"
         self.use_spectral = use_spectral
+        self.spectral_block = spectral_block
         self.image_size = image_size
         self.patch_size = patch_size
         self.num_channels = num_channels
@@ -264,7 +496,6 @@ class ScOTConfig(PretrainedConfig):
         self.initializer_range = initializer_range
         self.gate_distill_lambda = gate_distill_lambda
 
-
         self.hidden_size = int(embed_dim * 2 ** (len(depths) - 1))
         self.pretrained_window_sizes = (0, 0, 0, 0)
         self.num_out_channels = num_out_channels
@@ -273,12 +504,19 @@ class ScOTConfig(PretrainedConfig):
         self.residual_model = residual_model
 
         self.fft_norm = fft_norm
-        self.use_band_gate = True  
+        self.use_band_gate = True
         self.num_bands = num_bands
         self.band_pool = band_pool
         self.gate_hidden = gate_hidden
         self.hf_loss_lambda = hf_loss_lambda
         self.hf_loss_alpha = hf_loss_alpha
+        self.spectral_num_blocks = (
+            8 if spectral_num_blocks is None else spectral_num_blocks
+        )
+        self.spectral_mlp_ratio = spectral_mlp_ratio
+        self.spatial_ratio = spatial_ratio
+        self.spatial_padding_mode = spatial_padding_mode
+        self.mask_sharpness = mask_sharpness
 
 
 class LayerNorm(nn.LayerNorm):
@@ -297,9 +535,7 @@ class ConditionalLayerNorm(nn.Module):
         self.bias = nn.Linear(1, dim)
 
     def forward(self, x, time):
-        mean = x.mean(dim=-1, keepdim=True)
-        var = (x**2).mean(dim=-1, keepdim=True) - mean**2
-        x = (x - mean) / (var + self.eps).sqrt()
+        x = F.layer_norm(x, (x.shape[-1],), eps=self.eps)
         time = time.reshape(-1, 1).type_as(x)
         weight = self.weight(time).unsqueeze(1)
         bias = self.bias(time).unsqueeze(1)
@@ -310,50 +546,40 @@ class ConditionalLayerNorm(nn.Module):
 
 
 class ConvNeXtBlock(nn.Module):
-    r"""Taken from: https://github.com/facebookresearch/ConvNeXt/blob/main/models/convnext.py
-    ConvNeXt Block. There are two equivalent implementations:
-    (1) DwConv -> LayerNorm (channels_first) -> 1x1 Conv -> GELU -> 1x1 Conv; all in (N, C, H, W)
-    (2) DwConv -> Permute to (N, H, W, C); LayerNorm (channels_last) -> Linear -> GELU -> Linear; Permute back
-    We use (2) as we find it slightly faster in PyTorch
-
-    Args:
-        dim (int): Number of input channels.
-        drop_path (float): Stochastic depth rate. Default: 0.0
-        layer_scale_init_value (float): Init value for Layer Scale. Default: 1e-6.
-    """
-
     def __init__(self, config, dim, drop_path=0.0, layer_scale_init_value=1e-6):
         super().__init__()
+        pad_mode = (
+            getattr(config, "spatial_padding_mode", "zeros")
+            if (config.use_spectral and getattr(config, "spectral_block", "dual") != "legacy")
+            else "zeros"
+        )
         self.dwconv = nn.Conv2d(
-            dim, dim, kernel_size=7, padding=3, groups=dim
-        )  
+            dim, dim, kernel_size=7, padding=3, groups=dim, padding_mode=pad_mode
+        )
         if config.use_conditioning:
             layer_norm = ConditionalLayerNorm
         else:
             layer_norm = LayerNorm
         self.norm = layer_norm(dim, eps=config.layer_norm_eps)
-        self.pwconv1 = nn.Linear(
-            dim, 4 * dim
-        )  
+        self.pwconv1 = nn.Linear(dim, 4 * dim)
         self.act = nn.GELU()
         self.pwconv2 = nn.Linear(4 * dim, dim)
         self.weight = (
             nn.Parameter(layer_scale_init_value * torch.ones((dim)), requires_grad=True)
             if layer_scale_init_value > 0
             else None
-        )  
+        )
         self.drop_path = Swinv2DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
 
     def forward(self, x, time):
         batch_size, sequence_length, hidden_size = x.shape
-       
-        input_dim = math.floor(sequence_length**0.5)
+        input_dim = math.isqrt(sequence_length)
 
-        input = x
+        shortcut = x
         x = x.reshape(batch_size, input_dim, input_dim, hidden_size)
         x = x.permute(0, 3, 1, 2)
         x = self.dwconv(x)
-        x = x.permute(0, 2, 3, 1) 
+        x = x.permute(0, 2, 3, 1)
         x = self.norm(x, time)
         x = self.pwconv1(x)
         x = self.act(x)
@@ -362,7 +588,7 @@ class ConvNeXtBlock(nn.Module):
             x = self.weight * x
         x = x.reshape(batch_size, sequence_length, hidden_size)
 
-        x = input + self.drop_path(x)
+        x = shortcut + self.drop_path(x)
         return x
 
 
@@ -378,29 +604,23 @@ class ResNetBlock(nn.Module):
 
     def forward(self, x, time):
         batch_size, sequence_length, hidden_size = x.shape
-        input_dim = math.floor(sequence_length**0.5)
+        input_dim = math.isqrt(sequence_length)
 
-        input = x
+        shortcut = x
         x = x.reshape(batch_size, input_dim, input_dim, hidden_size)
         x = x.permute(0, 3, 1, 2)
         x = self.conv1(x)
         x = self.bn1(x)
-        x = nn.functional.leaky_relu(x)
+        x = F.leaky_relu(x)
         x = self.conv2(x)
         x = self.bn2(x)
         x = x.permute(0, 2, 3, 1)
         x = x.reshape(batch_size, sequence_length, hidden_size)
-        x = x + input
+        x = x + shortcut
         return x
 
 
 class ScOTPatchEmbeddings(nn.Module):
-    """
-    This class turns `pixel_values` of shape `(batch_size, num_channels, height, width)` into the initial
-    `hidden_states` (patch embeddings) of shape `(batch_size, seq_length, hidden_size)` to be consumed by a
-    Transformer.
-    """
-
     def __init__(self, config):
         super().__init__()
         image_size, patch_size = config.image_size, config.patch_size
@@ -434,15 +654,15 @@ class ScOTPatchEmbeddings(nn.Module):
     def maybe_pad(self, pixel_values, height, width):
         if width % self.patch_size[1] != 0:
             pad_values = (0, self.patch_size[1] - width % self.patch_size[1])
-            pixel_values = nn.functional.pad(pixel_values, pad_values)
+            pixel_values = F.pad(pixel_values, pad_values)
         if height % self.patch_size[0] != 0:
             pad_values = (0, 0, 0, self.patch_size[0] - height % self.patch_size[0])
-            pixel_values = nn.functional.pad(pixel_values, pad_values)
+            pixel_values = F.pad(pixel_values, pad_values)
         return pixel_values
 
     def forward(
         self, pixel_values: Optional[torch.FloatTensor]
-    ) -> Tuple[torch.Tensor, Tuple[int]]:
+    ) -> Tuple[torch.Tensor, Tuple[int, int]]:
         _, num_channels, height, width = pixel_values.shape
         if num_channels != self.num_channels:
             raise ValueError(
@@ -458,10 +678,6 @@ class ScOTPatchEmbeddings(nn.Module):
 
 
 class ScOTEmbeddings(nn.Module):
-    """
-    Construct the patch and position embeddings. Optionally, also the mask token.
-    """
-
     def __init__(self, config, use_mask_token=False):
         super().__init__()
 
@@ -494,7 +710,7 @@ class ScOTEmbeddings(nn.Module):
         pixel_values: Optional[torch.FloatTensor],
         bool_masked_pos: Optional[torch.BoolTensor] = None,
         time: Optional[torch.FloatTensor] = None,
-    ) -> Tuple[torch.Tensor]:
+    ) -> Tuple[torch.Tensor, Tuple[int, int]]:
         embeddings, output_dimensions = self.patch_embeddings(pixel_values)
         embeddings = self.norm(embeddings, time)
         batch_size, seq_len, _ = embeddings.size()
@@ -510,7 +726,6 @@ class ScOTEmbeddings(nn.Module):
         embeddings = self.dropout(embeddings)
 
         return embeddings, output_dimensions
-
 
 
 class ScOTLayer(nn.Module):
@@ -533,12 +748,20 @@ class ScOTLayer(nn.Module):
         self.set_shift_and_window_size(input_resolution)
 
         if self.config.use_spectral:
-            self.attention = SpectralWaveletGateBlock(
-                config=self.config,
-                dim=dim,
-                patch_grid=self.input_resolution,
-                drop_path=drop_path
-            )
+            if getattr(self.config, "spectral_block", "dual") == "legacy":
+                self.attention = _LegacySpectralGateBlock(
+                    config=self.config,
+                    dim=dim,
+                    patch_grid=self.input_resolution,
+                    drop_path=drop_path,
+                )
+            else:
+                self.attention = SpectralWaveletGateBlock(
+                    config=self.config,
+                    dim=dim,
+                    patch_grid=self.input_resolution,
+                    drop_path=drop_path,
+                )
             self.attn_type = "spectral"
         else:
             self.attention = Swinv2Attention(
@@ -561,6 +784,7 @@ class ScOTLayer(nn.Module):
         self.layernorm_after = layer_norm(dim, eps=config.layer_norm_eps)
         self.attn_mask_cache = {}
         self.pad_cache = {}
+
     def set_shift_and_window_size(self, input_resolution):
         target_window_size = (
             self.window_size
@@ -595,7 +819,7 @@ class ScOTLayer(nn.Module):
         cache_key = (height, width, self.shift_size, self.window_size, dtype)
         if cache_key in self.attn_mask_cache:
             return self.attn_mask_cache[cache_key]
-            
+
         if self.shift_size > 0:
             img_mask = torch.zeros((1, height, width, 1), dtype=dtype)
             height_slices = (
@@ -630,16 +854,16 @@ class ScOTLayer(nn.Module):
         if cache_key in self.pad_cache:
             pad_values = self.pad_cache[cache_key]
             if pad_values[3] > 0 or pad_values[5] > 0:
-                hidden_states = nn.functional.pad(hidden_states, pad_values)
+                hidden_states = F.pad(hidden_states, pad_values)
             return hidden_states, pad_values
-            
+
         pad_right = (self.window_size - width % self.window_size) % self.window_size
         pad_bottom = (self.window_size - height % self.window_size) % self.window_size
         pad_values = (0, 0, 0, pad_right, 0, pad_bottom)
         self.pad_cache[cache_key] = pad_values
-        
+
         if pad_right > 0 or pad_bottom > 0:
-            hidden_states = nn.functional.pad(hidden_states, pad_values)
+            hidden_states = F.pad(hidden_states, pad_values)
         return hidden_states, pad_values
 
     def forward(
@@ -652,40 +876,45 @@ class ScOTLayer(nn.Module):
         output_attentions: Optional[bool] = False,
         always_partition: Optional[bool] = False,
     ) -> Tuple[torch.Tensor, ...]:
-        if not always_partition:
-            self.set_shift_and_window_size(input_dimensions)
-        height, width = input_dimensions
-
-        batch_size, seq_len, channels = hidden_states.size()
         shortcut = hidden_states
-
-        hidden_states = hidden_states.view(batch_size, height, width, channels)
-        hidden_states, pad_values = self.maybe_pad(hidden_states, height, width)
-        _, height_pad, width_pad, _ = hidden_states.shape
 
         if self.config.use_spectral:
             attention_outputs = (None, None)
-            attn_out = self.attention(
-                shortcut,
-                time,
-                U_true=U_true
-            )
+            attn_out = self.attention(shortcut, time, U_true=U_true)
             self.last_gate_loss = getattr(self.attention, "last_gate_loss", None)
-            hidden_states = shortcut + attn_out    
+            if getattr(self.config, "spectral_block", "dual") == "legacy":
+                hidden_states = shortcut + attn_out
+            else:
+                hidden_states = shortcut + self.drop_path(
+                    self.layernorm_before(attn_out, time)
+                )
         else:
+            if not always_partition:
+                self.set_shift_and_window_size(input_dimensions)
+            height, width = input_dimensions
+            batch_size, _, channels = hidden_states.size()
+
+            hidden_states_4d = hidden_states.view(batch_size, height, width, channels)
+            hidden_states_4d, pad_values = self.maybe_pad(
+                hidden_states_4d, height, width
+            )
+            _, height_pad, width_pad, _ = hidden_states_4d.shape
+
             if self.shift_size > 0:
                 shifted = torch.roll(
-                    hidden_states,
+                    hidden_states_4d,
                     shifts=(-self.shift_size, -self.shift_size),
                     dims=(1, 2),
                 )
             else:
-                shifted = hidden_states
+                shifted = hidden_states_4d
 
             windows = window_partition(shifted, self.window_size)
             windows = windows.view(-1, self.window_size * self.window_size, channels)
 
-            attn_mask = self.get_attn_mask(height_pad, width_pad, dtype=hidden_states.dtype)
+            attn_mask = self.get_attn_mask(
+                height_pad, width_pad, dtype=hidden_states.dtype
+            )
             if attn_mask is not None:
                 attn_mask = attn_mask.to(windows.device)
 
@@ -697,29 +926,29 @@ class ScOTLayer(nn.Module):
             )
             attn_out = attention_outputs[0]
 
-            attn_windows = attn_out.view(-1, self.window_size, self.window_size, channels)
+            attn_windows = attn_out.view(
+                -1, self.window_size, self.window_size, channels
+            )
             rev = window_reverse(attn_windows, self.window_size, height_pad, width_pad)
 
-
             if self.shift_size > 0:
-                rev = torch.roll(rev, shifts=(self.shift_size, self.shift_size), dims=(1, 2))
-
+                rev = torch.roll(
+                    rev, shifts=(self.shift_size, self.shift_size), dims=(1, 2)
+                )
 
             if pad_values[3] > 0 or pad_values[5] > 0:
                 rev = rev[:, :height, :width, :].contiguous()
-
 
             merged = rev.view(batch_size, height * width, channels)
             hidden_states = shortcut + self.drop_path(
                 self.layernorm_before(merged, time)
             )
 
-
-
         residual = hidden_states
         layer_output = self.output(self.intermediate(hidden_states))
-        layer_output = residual + self.drop_path(self.layernorm_after(layer_output, time))
-
+        layer_output = residual + self.drop_path(
+            self.layernorm_after(layer_output, time)
+        )
 
         layer_outputs = (
             (layer_output, attention_outputs[1])
@@ -730,15 +959,10 @@ class ScOTLayer(nn.Module):
 
 
 class ScOTPatchRecovery(nn.Module):
-    """https://github.com/198808xc/Pangu-Weather/blob/main/pseudocode.py"""
-
     def __init__(self, config):
         super().__init__()
         image_size, patch_size = config.image_size, config.patch_size
-        num_out_channels, hidden_size = (
-            config.num_out_channels,
-            config.embed_dim,  
-        )
+        num_out_channels, hidden_size = config.num_out_channels, config.embed_dim
         image_size = (
             image_size
             if isinstance(image_size, collections.abc.Iterable)
@@ -767,12 +991,18 @@ class ScOTPatchRecovery(nn.Module):
             kernel_size=patch_size,
             stride=patch_size,
         )
+        pad_mode = (
+            getattr(config, "spatial_padding_mode", "zeros")
+            if (config.use_spectral and getattr(config, "spectral_block", "dual") != "legacy")
+            else "zeros"
+        )
         self.mixup = nn.Conv2d(
             num_out_channels,
             num_out_channels,
             kernel_size=5,
             stride=1,
             padding=2,
+            padding_mode=pad_mode,
             bias=False,
         )
 
@@ -795,20 +1025,8 @@ class ScOTPatchRecovery(nn.Module):
 
 
 class ScOTPatchMerging(nn.Module):
-    """
-    Patch Merging Layer.
-
-    Args:
-        input_resolution (`Tuple[int]`):
-            Resolution of input feature.
-        dim (`int`):
-            Number of input channels.
-        norm_layer (`nn.Module`, *optional*, defaults to `nn.LayerNorm`):
-            Normalization layer class.
-    """
-
     def __init__(
-        self, input_resolution: Tuple[int], dim: int, norm_layer: nn.Module = LayerNorm
+        self, input_resolution: Tuple[int, int], dim: int, norm_layer=LayerNorm
     ) -> None:
         super().__init__()
         self.input_resolution = input_resolution
@@ -820,8 +1038,7 @@ class ScOTPatchMerging(nn.Module):
         should_pad = (height % 2 == 1) or (width % 2 == 1)
         if should_pad:
             pad_values = (0, 0, 0, width % 2, 0, height % 2)
-            input_feature = nn.functional.pad(input_feature, pad_values)
-
+            input_feature = F.pad(input_feature, pad_values)
         return input_feature
 
     def forward(
@@ -831,7 +1048,7 @@ class ScOTPatchMerging(nn.Module):
         time: torch.Tensor,
     ) -> torch.Tensor:
         height, width = input_dimensions
-        batch_size, dim, num_channels = input_feature.shape
+        batch_size, _, num_channels = input_feature.shape
 
         input_feature = input_feature.view(batch_size, height, width, num_channels)
         input_feature = self.maybe_pad(input_feature, height, width)
@@ -842,9 +1059,7 @@ class ScOTPatchMerging(nn.Module):
         input_feature = torch.cat(
             [input_feature_0, input_feature_1, input_feature_2, input_feature_3], -1
         )
-        input_feature = input_feature.view(
-            batch_size, -1, 4 * num_channels
-        )  
+        input_feature = input_feature.view(batch_size, -1, 4 * num_channels)
 
         input_feature = self.reduction(input_feature)
         input_feature = self.norm(input_feature, time)
@@ -855,9 +1070,9 @@ class ScOTPatchMerging(nn.Module):
 class ScOTPatchUnmerging(nn.Module):
     def __init__(
         self,
-        input_resolution: Tuple[int],
+        input_resolution: Tuple[int, int],
         dim: int,
-        norm_layer: nn.Module = LayerNorm,
+        norm_layer=LayerNorm,
     ) -> None:
         super().__init__()
         self.input_resolution = input_resolution
@@ -882,7 +1097,7 @@ class ScOTPatchUnmerging(nn.Module):
     ) -> torch.Tensor:
         output_height, output_width = output_dimensions
         batch_size, seq_len, hidden_size = input_feature.shape
-        input_height = input_width = math.floor(seq_len**0.5)
+        input_height = input_width = math.isqrt(seq_len)
         input_feature = self.upsample(input_feature)
         input_feature = input_feature.reshape(
             batch_size, input_height, input_width, 2, 2, hidden_size // 2
@@ -959,9 +1174,8 @@ class ScOTEncodeStage(nn.Module):
         head_mask: Optional[torch.FloatTensor] = None,
         output_attentions: Optional[bool] = False,
         always_partition: Optional[bool] = False,
-    ) -> Tuple[torch.Tensor]:
+    ) -> Tuple[torch.Tensor, ...]:
         height, width = input_dimensions
-
         inputs = hidden_states
 
         for i, layer_module in enumerate(self.blocks):
@@ -1013,14 +1227,18 @@ class ScOTDecodeStage(nn.Module):
         pretrained_window_size=0,
     ):
         super().__init__()
-        self.U_true_conv = nn.Conv2d(
-            config.num_out_channels,  
-            dim,                      
-            kernel_size=1
-        )
-        self.U_true_projection = nn.Linear(config.num_out_channels, dim)
         self.config = config
         self.dim = dim
+        if (
+            getattr(config, "spectral_block", "dual") == "legacy"
+            or getattr(config, "gate_distill_lambda", 0.0) > 0.0
+        ):
+            self.U_true_conv = nn.Conv2d(config.num_out_channels, dim, kernel_size=1)
+            self.U_true_projection = nn.Linear(config.num_out_channels, dim)
+        else:
+            self.U_true_conv = None
+            self.U_true_projection = None
+
         window_size = (
             config.window_size
             if isinstance(config.window_size, collections.abc.Iterable)
@@ -1038,10 +1256,10 @@ class ScOTDecodeStage(nn.Module):
                         if (i % 2 == 0)
                         else [window_size[0] // 2, window_size[1] // 2]
                     ),
-                    drop_path=drop_path[depth - 1 - i],  
+                    drop_path=drop_path[depth - 1 - i],
                     pretrained_window_size=pretrained_window_size,
                 )
-                for i in reversed(range(depth)) 
+                for i in reversed(range(depth))
             ]
         )
 
@@ -1066,23 +1284,20 @@ class ScOTDecodeStage(nn.Module):
         head_mask: Optional[torch.Tensor] = None,
         output_attentions: Optional[bool] = False,
         always_partition: Optional[bool] = False,
-    ) -> Tuple[torch.Tensor]:
+    ) -> Tuple[torch.Tensor, ...]:
         height, width = input_dimensions
 
-        
-        if U_true is not None:
-            import torch.nn.functional as F
-            U_resized = F.interpolate(
+        if U_true is not None and self.U_true_conv is not None:
+            u_resized = F.interpolate(
                 U_true,
-                size=input_dimensions,           
+                size=input_dimensions,
                 mode="bilinear",
                 align_corners=False,
-            )  
-            U_true_resized = self.U_true_conv(U_resized)
+            )
+            u_true_resized = self.U_true_conv(u_resized)
         else:
-            U_true_resized = None
+            u_true_resized = None
 
-        
         stage_gate_loss = 0.0
 
         for i, layer_module in enumerate(self.blocks):
@@ -1092,21 +1307,18 @@ class ScOTDecodeStage(nn.Module):
                 hidden_states,
                 input_dimensions,
                 time,
-                U_true=U_true_resized,                   
+                U_true=u_true_resized,
                 head_mask=layer_head_mask,
                 output_attentions=output_attentions,
                 always_partition=always_partition,
             )
 
-            
             hidden_states = layer_outputs[0]
 
-            
             gl = getattr(layer_module, "last_gate_loss", None)
             if gl is not None:
                 stage_gate_loss = stage_gate_loss + gl
 
-        
         self.last_gate_loss = stage_gate_loss
 
         hidden_states_before_upsampling = hidden_states
@@ -1132,13 +1344,7 @@ class ScOTDecodeStage(nn.Module):
         return stage_outputs
 
 
-
 class ScOTEncoder(nn.Module):
-    """
-    This is just a Swinv2Encoder with changed dpr.
-    We just have to change the drop path rate since we also have a decoder by default.
-    """
-
     def __init__(self, config, grid_size, pretrained_window_sizes=(0, 0, 0, 0)):
         super().__init__()
         self.num_layers = len(config.depths)
@@ -1195,7 +1401,6 @@ class ScOTEncoder(nn.Module):
 
         if output_hidden_states:
             batch_size, _, hidden_size = hidden_states.shape
-            
             reshaped_hidden_state = hidden_states.view(
                 batch_size, *input_dimensions, hidden_size
             )
@@ -1269,8 +1474,6 @@ class ScOTEncoder(nn.Module):
 
 
 class ScOTDecoder(nn.Module):
-    """Here we do reverse encoder."""
-
     def __init__(self, config, grid_size, pretrained_window_sizes=(0, 0, 0, 0)):
         super().__init__()
         self.num_layers = len(config.depths)
@@ -1328,7 +1531,7 @@ class ScOTDecoder(nn.Module):
         all_hidden_states = () if output_hidden_states else None
         all_reshaped_hidden_states = () if output_hidden_states else None
         all_self_attentions = () if output_attentions else None
-        lambda_gate = getattr(self.config, "gate_distill_lambda", 0.0) if hasattr(self, "config") else 0.0
+        lambda_gate = getattr(self.config, "gate_distill_lambda", 0.0)
         if not (self.training and lambda_gate > 0.0):
             U_true = None
 
@@ -1363,7 +1566,7 @@ class ScOTDecoder(nn.Module):
                     hidden_states,
                     input_dimensions,
                     time,
-                    U_true=U_true,                     
+                    U_true=U_true,
                     head_mask=layer_head_mask,
                     output_attentions=output_attentions,
                     always_partition=always_partition,
@@ -1416,10 +1619,7 @@ class ScOTDecoder(nn.Module):
         )
 
 
-
 class ScOT(Swinv2PreTrainedModel):
-    """Inspired by https://github.com/huggingface/transformers/blob/v4.35.2/src/transformers/models/swinv2/modeling_swinv2.py#L1129"""
-
     def __init__(self, config, use_mask_token=False):
         super().__init__(config)
 
@@ -1456,7 +1656,39 @@ class ScOT(Swinv2PreTrainedModel):
             ]
         )
 
+        h = w = (
+            config.image_size
+            if isinstance(config.image_size, int)
+            else config.image_size[0]
+        )
+        fy = torch.fft.fftfreq(h, d=1.0).abs()
+        fx = torch.fft.rfftfreq(w, d=1.0).abs()
+        ry = fy / (fy.max() + 1e-8)
+        rx = fx / (fx.max() + 1e-8)
+        r = torch.sqrt(ry[:, None] ** 2 + rx[None, :] ** 2)
+        w_hf = (r / (r.max() + 1e-8)).pow(config.hf_loss_alpha)
+        self.register_buffer("_hf_weight", w_hf, persistent=False)
+
         self.post_init()
+
+    def _init_weights(self, module):
+        super()._init_weights(module)
+        if isinstance(module, SpectralWaveletGateBlock):
+            with torch.no_grad():
+                module.mode_weight[..., 0].normal_(mean=1.0, std=0.02)
+                module.mode_weight[..., 1].normal_(mean=0.0, std=0.02)
+                module.spec_scale.fill_(1.0)
+                module.local_scale.fill_(1.0)
+
+    def _compute_hf_weight(self, height: int, width: int, device, dtype):
+        if self._hf_weight.shape == (height, width // 2 + 1):
+            return self._hf_weight.to(device=device, dtype=dtype)
+        fy = torch.fft.fftfreq(height, d=1.0, device=device).abs()
+        fx = torch.fft.rfftfreq(width, d=1.0, device=device).abs()
+        ry = fy / (fy.max() + 1e-8)
+        rx = fx / (fx.max() + 1e-8)
+        r = torch.sqrt(ry[:, None] ** 2 + rx[None, :] ** 2)
+        return (r / (r.max() + 1e-8)).pow(self.config.hf_loss_alpha).to(dtype)
 
     def get_input_embeddings(self):
         return self.embeddings.patch_embeddings
@@ -1468,28 +1700,34 @@ class ScOT(Swinv2PreTrainedModel):
             self.decoder.layers[layer].attention.prune_heads(heads)
 
     def _downsample(self, image, target_size):
-        image_size = image.shape[-2]
-        freqs = torch.fft.fftfreq(image_size, d=1 / image_size)
-        sel = torch.logical_and(freqs >= -target_size / 2, freqs <= target_size / 2 - 1)
-        image_hat = torch.fft.fft2(image, norm="forward")
-        image_hat = image_hat[:, :, sel, :][:, :, :, sel]
-        image = torch.fft.ifft2(image_hat, norm="forward").real
-        return image
+        amp_device = "cuda" if image.is_cuda else "cpu"
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            image_size = image.shape[-2]
+            freqs = torch.fft.fftfreq(image_size, d=1 / image_size, device=image.device)
+            sel = torch.logical_and(
+                freqs >= -target_size / 2, freqs <= target_size / 2 - 1
+            )
+            image_hat = torch.fft.fft2(image.float(), norm="forward")
+            image_hat = image_hat[:, :, sel, :][:, :, :, sel]
+            out = torch.fft.ifft2(image_hat, norm="forward").real
+        return out.to(image.dtype)
 
     def _upsample(self, image, target_size):
-        image_size = image.shape[-2]
-        image_hat = torch.fft.fft2(image, norm="forward")
-        image_hat = torch.fft.fftshift(image_hat)
-        pad_size = (target_size - image_size) // 2
-        real = nn.functional.pad(
-            image_hat.real, (pad_size, pad_size, pad_size, pad_size), value=0.0
-        )
-        imag = nn.functional.pad(
-            image_hat.imag, (pad_size, pad_size, pad_size, pad_size), value=0.0
-        )
-        image_hat = torch.fft.ifftshift(torch.complex(real, imag))
-        image = torch.fft.ifft2(image_hat, norm="forward").real
-        return image
+        amp_device = "cuda" if image.is_cuda else "cpu"
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            image_size = image.shape[-2]
+            image_hat = torch.fft.fft2(image.float(), norm="forward")
+            image_hat = torch.fft.fftshift(image_hat)
+            pad_size = (target_size - image_size) // 2
+            real = F.pad(
+                image_hat.real, (pad_size, pad_size, pad_size, pad_size), value=0.0
+            )
+            imag = F.pad(
+                image_hat.imag, (pad_size, pad_size, pad_size, pad_size), value=0.0
+            )
+            image_hat = torch.fft.ifftshift(torch.complex(real, imag))
+            out = torch.fft.ifft2(image_hat, norm="forward").real
+        return out.to(image.dtype)
 
     def forward(
         self,
@@ -1534,11 +1772,16 @@ class ScOT(Swinv2PreTrainedModel):
             )
 
         image_size = pixel_values.shape[2]
-        if image_size != self.config.image_size:
-            if image_size < self.config.image_size:
-                pixel_values = self._upsample(pixel_values, self.config.image_size)
+        target_image_size = (
+            self.config.image_size
+            if isinstance(self.config.image_size, int)
+            else self.config.image_size[0]
+        )
+        if image_size != target_image_size:
+            if image_size < target_image_size:
+                pixel_values = self._upsample(pixel_values, target_image_size)
             else:
-                pixel_values = self._downsample(pixel_values, self.config.image_size)
+                pixel_values = self._downsample(pixel_values, target_image_size)
 
         embedding_output, input_dimensions = self.embeddings(
             pixel_values, bool_masked_pos=bool_masked_pos, time=time
@@ -1567,16 +1810,16 @@ class ScOT(Swinv2PreTrainedModel):
                 else:
                     skip_states[i] = block(skip_states[i], time)
 
-        input_dim = math.floor(skip_states[-1].shape[1] ** 0.5)
+        input_dim = math.isqrt(skip_states[-1].shape[1])
 
         lambda_gate = getattr(self.config, "gate_distill_lambda", 0.0)
-        U_for_distill = labels if (self.training and lambda_gate > 0.0) else None
+        u_for_distill = labels if (self.training and lambda_gate > 0.0) else None
 
         decoder_output = self.decoder(
             skip_states[-1],
             (input_dim, input_dim),
             time=time,
-            U_true=U_for_distill,
+            U_true=u_for_distill,
             skip_states=skip_states[:-1],
             head_mask=head_mask_decoder,
             output_attentions=output_attentions,
@@ -1588,94 +1831,71 @@ class ScOT(Swinv2PreTrainedModel):
         prediction = self.patch_recovery(sequence_output)
         if self.config.learn_residual:
             if self.config.num_channels > self.config.num_out_channels:
-                pixel_values = pixel_values[:, 0 : self.config.num_out_channels]
-            prediction += pixel_values
+                base = pixel_values[:, 0 : self.config.num_out_channels]
+            else:
+                base = pixel_values
+            prediction = prediction + base
 
-        if image_size != self.config.image_size:
-            if image_size > self.config.image_size:
+        if image_size != target_image_size:
+            if image_size > target_image_size:
                 prediction = self._upsample(prediction, image_size)
             else:
                 prediction = self._downsample(prediction, image_size)
 
-        if pixel_mask is not None:
+        if pixel_mask is not None and labels is not None:
             prediction[pixel_mask] = labels[pixel_mask].type_as(prediction)
 
         loss = None
         if labels is not None:
-            if self.config.p == 1:
-                loss_fn = nn.functional.l1_loss
-            elif self.config.p == 2:
-                loss_fn = nn.functional.mse_loss
-            else:
-                raise ValueError("p must be 1 or 2")
-            if self.config.channel_slice_list_normalized_loss is not None:
-                loss = torch.mean(
-                    torch.stack(
-                        [
-                            loss_fn(
-                                prediction[
-                                    :,
-                                    self.config.channel_slice_list_normalized_loss[
-                                        i
-                                    ] : self.config.channel_slice_list_normalized_loss[
-                                        i + 1
-                                    ],
-                                ],
-                                labels[
-                                    :,
-                                    self.config.channel_slice_list_normalized_loss[
-                                        i
-                                    ] : self.config.channel_slice_list_normalized_loss[
-                                        i + 1
-                                    ],
-                                ],
-                            )
-                            / (
+            amp_device = "cuda" if prediction.is_cuda else "cpu"
+            with torch.amp.autocast(device_type=amp_device, enabled=False):
+                pred_f = prediction.float()
+                lbl_f = labels.float()
+                if self.config.p == 1:
+                    loss_fn = F.l1_loss
+                elif self.config.p == 2:
+                    loss_fn = F.mse_loss
+                else:
+                    raise ValueError("p must be 1 or 2")
+                if self.config.channel_slice_list_normalized_loss is not None:
+                    slices = self.config.channel_slice_list_normalized_loss
+                    loss = torch.mean(
+                        torch.stack(
+                            [
                                 loss_fn(
-                                    labels[
-                                        :,
-                                        self.config.channel_slice_list_normalized_loss[
-                                            i
-                                        ] : self.config.channel_slice_list_normalized_loss[
-                                            i + 1
-                                        ],
-                                    ],
-                                    torch.zeros_like(
-                                        labels[
-                                            :,
-                                            self.config.channel_slice_list_normalized_loss[
-                                                i
-                                            ] : self.config.channel_slice_list_normalized_loss[
-                                                i + 1
-                                            ],
-                                        ]
-                                    ),
+                                    pred_f[:, slices[i] : slices[i + 1]],
+                                    lbl_f[:, slices[i] : slices[i + 1]],
                                 )
-                                + 1e-10
-                            )
-                            for i in range(
-                                len(self.config.channel_slice_list_normalized_loss) - 1
-                            )
-                        ]
+                                / (
+                                    loss_fn(
+                                        lbl_f[:, slices[i] : slices[i + 1]],
+                                        torch.zeros_like(
+                                            lbl_f[:, slices[i] : slices[i + 1]]
+                                        ),
+                                    )
+                                    + 1e-10
+                                )
+                                for i in range(len(slices) - 1)
+                            ]
+                        )
                     )
-                )
-            else:
-                loss = loss_fn(prediction, labels)
+                else:
+                    loss = loss_fn(pred_f, lbl_f)
 
-            fft_norm = self.config.fft_norm
-            alpha = self.config.hf_loss_alpha
-            err = (prediction - labels)
-            B, C, H, W = err.shape
-            Ef = torch.fft.rfft2(err, norm=fft_norm)                  
-            spec = (Ef.real**2 + Ef.imag**2)                         
-            fy = torch.fft.fftfreq(H, d=1.0).abs().to(err.device)
-            fx = torch.fft.rfftfreq(W, d=1.0).abs().to(err.device)
-            ry = fy / (fy.max() + 1e-8)
-            rx = fx / (fx.max() + 1e-8)
-            r  = torch.sqrt(ry[:,None]**2 + rx[None,:]**2)            
-            w  = (r / (r.max() + 1e-8)).pow(alpha)
-            L_hf = (spec * w).mean()
-            loss = loss + self.config.hf_loss_lambda * L_hf
+                if self.config.use_spectral and self.config.hf_loss_lambda > 0.0:
+                    err = pred_f - lbl_f
+                    _, _, height, width = err.shape
+                    w = self._compute_hf_weight(height, width, err.device, err.dtype)
+                    ef = torch.fft.rfft2(err, norm="ortho")
+                    tf = torch.fft.rfft2(lbl_f, norm="ortho")
+                    w_anch = 1.0 + 3.0 * w
+                    num = torch.sqrt(
+                        ((ef.real.square() + ef.imag.square()) * w_anch).mean() + 1e-12
+                    )
+                    den = torch.sqrt(
+                        ((tf.real.square() + tf.imag.square()) * w_anch).mean() + 1e-12
+                    )
+                    loss = loss + self.config.hf_loss_lambda * (num / (den + 1e-8))
 
         if self.training and lambda_gate > 0.0:
             gl_total = getattr(self.decoder, "last_gate_loss", None)
@@ -1708,3 +1928,5 @@ class ScOT(Swinv2PreTrainedModel):
         )
 
 
+DriftNetConfig = ScOTConfig
+DriftNet = ScOT
