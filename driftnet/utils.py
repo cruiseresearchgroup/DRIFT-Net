@@ -79,6 +79,11 @@ def read_cli(parser):
         default=None,
         help="If set, moves the data to this directory and trains from there.",
     )
+    parser.add_argument(
+        "--torch_compile",
+        action="store_true",
+        help="Whether to compile the model with torch.compile.",
+    )
     return parser
 
 

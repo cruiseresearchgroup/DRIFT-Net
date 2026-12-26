@@ -150,7 +150,7 @@ class _LegacySpectralGateBlock(nn.Module):
     def forward(self, x, time, U_true=None):
         self.last_gate_loss = None
         batch_size, seq_len, channels = x.shape
-        h = w = math.isqrt(seq_len)
+        h = w = int(seq_len**0.5)
         x2 = x.view(batch_size, h, w, channels).permute(0, 3, 1, 2)
         amp_device = "cuda" if x2.is_cuda else "cpu"
 
@@ -212,13 +212,12 @@ def _build_isotropic_freq_buffers(h: int, w: int, num_bands: int, device=None):
     band_id_flat = band_id.reshape(-1)
 
     freq_len = h * w_fft
-    pool_mat = torch.zeros(freq_len, num_bands, dtype=torch.float32, device=device)
+    pool_mat_t = torch.zeros(num_bands, freq_len, dtype=torch.float32, device=device)
     for b in range(num_bands):
         mask = band_id_flat == b
-        cnt = mask.sum().item()
-        if cnt > 0:
-            pool_mat[mask, b] = 1.0 / cnt
-    return fy[:, None], fx[None, :], band_id_flat, pool_mat
+        cnt = mask.sum().clamp(min=1).to(torch.float32)
+        pool_mat_t[b] = mask.to(torch.float32) / cnt
+    return fy[:, None], fx[None, :], band_id_flat, pool_mat_t
 
 
 class RadialBandGate(nn.Module):
@@ -229,9 +228,9 @@ class RadialBandGate(nn.Module):
         self.w_fft = w // 2 + 1
         self.num_bands = num_bands
 
-        _, _, band_id_flat, pool_mat = _build_isotropic_freq_buffers(h, w, num_bands)
+        _, _, band_id_flat, pool_mat_t = _build_isotropic_freq_buffers(h, w, num_bands)
         self.register_buffer("band_id_flat", band_id_flat, persistent=False)
-        self.register_buffer("pool_mat", pool_mat, persistent=False)
+        self.register_buffer("pool_mat_t", pool_mat_t, persistent=False)
 
         self.mlp = nn.Sequential(
             nn.Linear(num_bands, hidden),
@@ -241,22 +240,21 @@ class RadialBandGate(nn.Module):
         )
 
     def forward(self, mag_sq: torch.Tensor) -> torch.Tensor:
-        batch_size, channels, h_fft, w_fft = mag_sq.shape
+        batch_size, h_fft, w_fft, channels = mag_sq.shape
         if h_fft == self.h and w_fft == self.w_fft:
             band_id_flat = self.band_id_flat
-            pool_mat = self.pool_mat
+            pool_mat_t = self.pool_mat_t
         else:
-            _, _, band_id_flat, pool_mat = _build_isotropic_freq_buffers(
+            _, _, band_id_flat, pool_mat_t = _build_isotropic_freq_buffers(
                 h_fft, (w_fft - 1) * 2, self.num_bands, device=mag_sq.device
             )
 
-        feat = torch.log1p(mag_sq.flatten(2))
-        means = torch.matmul(feat, pool_mat.to(feat.dtype))
-        alpha_band = self.mlp(means)
-        alpha = alpha_band.index_select(2, band_id_flat).view(
-            batch_size, channels, h_fft, w_fft
+        feat = torch.log1p(mag_sq.reshape(batch_size, h_fft * w_fft, channels))
+        means = torch.matmul(pool_mat_t.to(feat.dtype), feat).transpose(1, 2)
+        alpha_band = self.mlp(means).transpose(1, 2).contiguous()
+        return alpha_band.index_select(1, band_id_flat).view(
+            batch_size, h_fft, w_fft, channels
         )
-        return alpha
 
 
 class ComplexBlockMLP(nn.Module):
@@ -268,30 +266,46 @@ class ComplexBlockMLP(nn.Module):
         self.block_size = dim // num_blocks
         hidden_ch = max(num_blocks * 4, int(round(2 * dim * mlp_ratio)))
         hidden_ch = ((hidden_ch + num_blocks - 1) // num_blocks) * num_blocks
+        self.hidden_per_block = hidden_ch // num_blocks
 
-        self.fc1 = nn.Conv2d(
-            2 * dim, hidden_ch, kernel_size=1, groups=num_blocks, bias=True
-        )
-        self.fc2 = nn.Conv2d(
-            hidden_ch, 2 * dim, kernel_size=1, groups=num_blocks, bias=True
-        )
+        d2 = 2 * self.block_size
+        hb = self.hidden_per_block
+        self.weight1 = nn.Parameter(torch.empty(num_blocks, d2, hb))
+        self.bias1 = nn.Parameter(torch.empty(num_blocks, 1, hb))
+        self.weight2 = nn.Parameter(torch.empty(num_blocks, hb, d2))
+        self.bias2 = nn.Parameter(torch.empty(num_blocks, 1, d2))
+        self.reset_parameters()
 
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        batch_size, channels, height, w_fft = z.shape
+    def reset_parameters(self):
+        bound1 = 1.0 / math.sqrt(2 * self.block_size)
+        bound2 = 1.0 / math.sqrt(self.hidden_per_block)
+        with torch.no_grad():
+            self.weight1.uniform_(-bound1, bound1)
+            self.bias1.uniform_(-bound1, bound1)
+            self.weight2.uniform_(-bound2, bound2)
+            self.bias2.uniform_(-bound2, bound2)
+
+    def forward(
+        self, z_r: torch.Tensor, z_i: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        batch_size, height, w_fft, channels = z_r.shape
+        n_tokens = batch_size * height * w_fft
         k = self.num_blocks
         d = self.block_size
-        z_ri = torch.stack(
-            (z.real.view(batch_size, k, d, height, w_fft),
-             z.imag.view(batch_size, k, d, height, w_fft)),
-            dim=2,
-        ).reshape(batch_size, 2 * channels, height, w_fft)
-        out = self.fc2(F.gelu(self.fc1(z_ri))).float().view(
-            batch_size, k, 2, d, height, w_fft
+
+        zr_k = z_r.reshape(n_tokens, k, d).transpose(0, 1)
+        zi_k = z_i.reshape(n_tokens, k, d).transpose(0, 1)
+        x_k = torch.stack((zr_k, zi_k), dim=-1).reshape(k, n_tokens, 2 * d).to(
+            self.weight1.dtype
         )
-        return torch.complex(
-            out[:, :, 0].reshape(batch_size, channels, height, w_fft),
-            out[:, :, 1].reshape(batch_size, channels, height, w_fft),
+        h_act = F.gelu(torch.bmm(x_k, self.weight1) + self.bias1)
+        y_ri = (
+            (torch.bmm(h_act, self.weight2) + self.bias2)
+            .float()
+            .transpose(0, 1)
+            .reshape(batch_size, height, w_fft, channels, 2)
         )
+        return y_ri[..., 0], y_ri[..., 1]
 
 
 class SpectralWaveletGateBlock(nn.Module):
@@ -316,9 +330,9 @@ class SpectralWaveletGateBlock(nn.Module):
         self.ky = nn.Parameter(torch.tensor(0.5))
         self.mask_sharpness = getattr(config, "mask_sharpness", 6.0)
 
-        mode_w = torch.zeros(dim, h, self.w_fft, 2)
-        mode_w[..., 0] = 1.0 + torch.randn(dim, h, self.w_fft) * 0.02
-        mode_w[..., 1] = torch.randn(dim, h, self.w_fft) * 0.02
+        mode_w = torch.zeros(h, self.w_fft, dim, 2)
+        mode_w[..., 0] = 1.0 + torch.randn(h, self.w_fft, dim) * 0.02
+        mode_w[..., 1] = torch.randn(h, self.w_fft, dim) * 0.02
         self.mode_weight = nn.Parameter(mode_w)
 
         self.spec_mlp = ComplexBlockMLP(
@@ -338,8 +352,9 @@ class SpectralWaveletGateBlock(nn.Module):
         c_sp = max(8, int(round(dim * spatial_ratio)))
         k_sp = 5 if min(h, w) >= 8 else 3
         pad_mode = getattr(config, "spatial_padding_mode", "zeros")
+        self.c_sp = c_sp
 
-        self.spatial_in = nn.Conv2d(dim, 2 * c_sp, kernel_size=1, bias=True)
+        self.spatial_in = nn.Linear(dim, 2 * c_sp, bias=True)
         self.spatial_dw = nn.Conv2d(
             c_sp,
             c_sp,
@@ -349,10 +364,10 @@ class SpectralWaveletGateBlock(nn.Module):
             padding_mode=pad_mode,
             bias=True,
         )
-        self.spatial_out = nn.Conv2d(c_sp, dim, kernel_size=1, bias=True)
+        self.spatial_out = nn.Linear(c_sp, dim, bias=True)
 
-        self.spec_scale = nn.Parameter(torch.ones(1, dim, 1, 1))
-        self.local_scale = nn.Parameter(torch.ones(1, dim, 1, 1))
+        self.spec_scale = nn.Parameter(torch.ones(1, 1, dim))
+        self.local_scale = nn.Parameter(torch.ones(1, 1, dim))
 
         self.last_gate_loss = None
 
@@ -363,50 +378,62 @@ class SpectralWaveletGateBlock(nn.Module):
         fy, fx, _, _ = _build_isotropic_freq_buffers(
             h, w, self.config.num_bands, device=device
         )
-        mw = self.mode_weight.permute(3, 0, 1, 2)
+        mw = self.mode_weight.permute(3, 2, 0, 1)
         mw = F.interpolate(mw, size=(h, w_fft), mode="bilinear", align_corners=False)
-        mw = mw.permute(1, 2, 3, 0).contiguous()
+        mw = mw.permute(2, 3, 1, 0).contiguous()
         return mw, fy.square(), fx.square()
 
     def forward(self, x: torch.Tensor, time=None, U_true=None) -> torch.Tensor:
         self.last_gate_loss = None
         batch_size, seq_len, channels = x.shape
-        h = w = math.isqrt(seq_len)
+        h = w = int(seq_len**0.5)
 
-        x2 = x.view(batch_size, h, w, channels).permute(0, 3, 1, 2)
-        amp_device = "cuda" if x2.is_cuda else "cpu"
+        x_hw = x.view(batch_size, h, w, channels)
+        amp_device = "cuda" if x_hw.is_cuda else "cpu"
 
         with torch.amp.autocast(device_type=amp_device, enabled=False):
-            xf = torch.fft.rfft2(x2.float(), norm="ortho")
+            xf = torch.fft.rfft2(x_hw.float(), dim=(1, 2), norm="ortho")
+            xf_r = xf.real
+            xf_i = xf.imag
             mw, fy_sq, fx_sq = self._get_mode_weight_and_freqs(h, w, xf.device)
 
             inv_cx_sq = 1.0 / (0.15 + 0.85 * torch.sigmoid(self.kx.float())).square()
             inv_cy_sq = 1.0 / (0.15 + 0.85 * torch.sigmoid(self.ky.float())).square()
             dist_sq = fy_sq * inv_cy_sq + fx_sq * inv_cx_sq
             soft_mask = torch.sigmoid(self.mask_sharpness * (1.0 - dist_sq))[
-                None, None
+                None, :, :, None
             ]
 
-            h_complex = torch.view_as_complex(mw.float())
-            z_filt = xf * h_complex.unsqueeze(0)
-            mag_sq = xf.real.square() + xf.imag.square()
+            mw_f = mw.float()
+            hr = mw_f[..., 0]
+            hi = mw_f[..., 1]
+            zf_r = xf_r * hr - xf_i * hi
+            zf_i = xf_r * hi + xf_i * hr
+            mag_sq = xf_r.square() + xf_i.square()
             alpha = self.band_gate(mag_sq)
 
-        z_mlp = self.spec_mlp(z_filt)
+        zm_r, zm_i = self.spec_mlp(zf_r, zf_i)
 
         with torch.amp.autocast(device_type=amp_device, enabled=False):
-            z_spec = z_filt + soft_mask * z_mlp
-            z_out = xf + alpha * (z_spec - xf)
-            x_spec = torch.fft.irfft2(z_out, s=(h, w), norm="ortho").to(x2.dtype)
+            zo_r = xf_r + alpha * ((zf_r - xf_r) + soft_mask * zm_r)
+            zo_i = xf_i + alpha * ((zf_i - xf_i) + soft_mask * zm_i)
+            x_spec = (
+                torch.fft.irfft2(
+                    torch.complex(zo_r, zo_i), s=(h, w), dim=(1, 2), norm="ortho"
+                )
+                .to(x.dtype)
+                .reshape(batch_size, seq_len, channels)
+            )
 
-        u, v = self.spatial_in(x2).chunk(2, dim=1)
-        x_local = self.spatial_out(self.spatial_dw(u) * F.gelu(v))
-
-        return (
-            (self.spec_scale * x_spec + self.local_scale * x_local)
+        u, v = self.spatial_in(x).chunk(2, dim=-1)
+        u_dw = (
+            self.spatial_dw(u.view(batch_size, h, w, self.c_sp).permute(0, 3, 1, 2))
             .permute(0, 2, 3, 1)
-            .reshape(batch_size, seq_len, channels)
+            .reshape(batch_size, seq_len, self.c_sp)
         )
+        x_local = self.spatial_out(u_dw * F.gelu(v))
+
+        return self.spec_scale * x_spec + self.local_scale * x_local
 
 
 @dataclass
@@ -573,7 +600,7 @@ class ConvNeXtBlock(nn.Module):
 
     def forward(self, x, time):
         batch_size, sequence_length, hidden_size = x.shape
-        input_dim = math.isqrt(sequence_length)
+        input_dim = int(sequence_length**0.5)
 
         shortcut = x
         x = x.reshape(batch_size, input_dim, input_dim, hidden_size)
@@ -604,7 +631,7 @@ class ResNetBlock(nn.Module):
 
     def forward(self, x, time):
         batch_size, sequence_length, hidden_size = x.shape
-        input_dim = math.isqrt(sequence_length)
+        input_dim = int(sequence_length**0.5)
 
         shortcut = x
         x = x.reshape(batch_size, input_dim, input_dim, hidden_size)
@@ -1097,7 +1124,7 @@ class ScOTPatchUnmerging(nn.Module):
     ) -> torch.Tensor:
         output_height, output_width = output_dimensions
         batch_size, seq_len, hidden_size = input_feature.shape
-        input_height = input_width = math.isqrt(seq_len)
+        input_height = input_width = int(seq_len**0.5)
         input_feature = self.upsample(input_feature)
         input_feature = input_feature.reshape(
             batch_size, input_height, input_width, 2, 2, hidden_size // 2
@@ -1673,7 +1700,9 @@ class ScOT(Swinv2PreTrainedModel):
 
     def _init_weights(self, module):
         super()._init_weights(module)
-        if isinstance(module, SpectralWaveletGateBlock):
+        if isinstance(module, ComplexBlockMLP):
+            module.reset_parameters()
+        elif isinstance(module, SpectralWaveletGateBlock):
             with torch.no_grad():
                 module.mode_weight[..., 0].normal_(mean=1.0, std=0.02)
                 module.mode_weight[..., 1].normal_(mean=0.0, std=0.02)
@@ -1810,7 +1839,7 @@ class ScOT(Swinv2PreTrainedModel):
                 else:
                     skip_states[i] = block(skip_states[i], time)
 
-        input_dim = math.isqrt(skip_states[-1].shape[1])
+        input_dim = int(skip_states[-1].shape[1] ** 0.5)
 
         lambda_gate = getattr(self.config, "gate_distill_lambda", 0.0)
         u_for_distill = labels if (self.training and lambda_gate > 0.0) else None

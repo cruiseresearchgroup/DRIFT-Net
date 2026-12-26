@@ -329,7 +329,9 @@ if __name__ == "__main__":
         gradient_checkpointing=False,
         auto_find_batch_size=False,
         full_determinism=False,
-        torch_compile=False,
+        torch_compile=bool(
+            params.torch_compile or config.get("torch_compile", False)
+        ),
         report_to="wandb",
         run_name=params.wandb_run_name,
     )
